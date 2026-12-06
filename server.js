@@ -2,18 +2,25 @@
 // Runs behind oauth2-proxy (single user), so there is no auth here.
 //   node server.js                 serve on $PORT (default 8080) under $BASE_PATH (default /spark)
 //   node server.js backup <file>   write a consistent copy of the DB (VACUUM INTO) for backups
+// Optional: NTFY_URL (topic URL) + NTFY_TOKEN enable the daily reminder; APP_URL is its click target.
 'use strict';
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 
 const PORT = Number(process.env.PORT || 8080);
 const BASE = (process.env.BASE_PATH ?? '/spark').replace(/\/$/, '');
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'data', 'spark.db');
 const PUBLIC = path.join(__dirname, 'public');
+const PHOTO_DIR = process.env.PHOTO_DIR || path.join(path.dirname(DB_PATH), 'photos');
+const NTFY_URL = process.env.NTFY_URL || '';
+const NTFY_TOKEN = process.env.NTFY_TOKEN || '';
+const APP_URL = process.env.APP_URL || '';
 
 fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+fs.mkdirSync(PHOTO_DIR, { recursive: true });
 const db = new DatabaseSync(DB_PATH);
 db.exec(`
   PRAGMA journal_mode = WAL;
@@ -37,6 +44,11 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS reviews (
     week TEXT PRIMARY KEY, picked_idea_id INTEGER, notes TEXT NOT NULL DEFAULT '');
   CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS photos (
+    id INTEGER PRIMARY KEY, day TEXT NOT NULL, session_id INTEGER, file TEXT NOT NULL, mime TEXT NOT NULL,
+    size INTEGER NOT NULL, caption TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now')));
+  CREATE INDEX IF NOT EXISTS photos_day ON photos(day);
+  CREATE INDEX IF NOT EXISTS photos_session ON photos(session_id);
 `);
 
 const DEFAULTS = {
@@ -58,7 +70,13 @@ if (!db.prepare('SELECT 1 FROM checklist_items LIMIT 1').get()) {
   const ins = db.prepare('INSERT INTO checklist_items (text, position) VALUES (?, ?)');
   DEFAULTS.checklist.forEach((t, i) => ins.run(t, i));
 }
-for (const key of ['mediums', 'constraints']) {
+// Columns added after v1: create-if-missing so existing DBs migrate in place.
+const sessionCols = db.prepare('PRAGMA table_info(sessions)').all().map((c) => c.name);
+if (!sessionCols.includes('study')) db.exec('ALTER TABLE sessions ADD COLUMN study INTEGER NOT NULL DEFAULT 0');
+if (!sessionCols.includes('source')) db.exec("ALTER TABLE sessions ADD COLUMN source TEXT NOT NULL DEFAULT ''");
+
+DEFAULTS.reminder = { enabled: false, time: '19:00', days: [1, 2, 3, 4, 5, 6, 0], skipIfPracticed: true };
+for (const key of ['mediums', 'constraints', 'reminder']) {
   db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)').run(key, JSON.stringify(DEFAULTS[key]));
 }
 
@@ -82,6 +100,12 @@ const checklist = (day) => db.prepare(`
 const addDays = (day, n) => {
   const d = new Date(day + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10);
 };
+const photosFor = (ids) => {
+  if (!ids.length) return {};
+  const rows = db.prepare(`SELECT id, session_id, day, caption FROM photos WHERE session_id IN (${ids.map(() => '?').join(',')}) ORDER BY id`).all(...ids);
+  const by = {}; rows.forEach((r) => (by[r.session_id] ||= []).push(r)); return by;
+};
+const withPhotos = (sessions) => { const by = photosFor(sessions.map((s) => s.id)); return sessions.map((s) => ({ ...s, photos: by[s.id] || [] })); };
 const str = (v, max = 2000) => String(v ?? '').trim().slice(0, max);
 const int = (v) => Math.max(0, Math.min(100000, parseInt(v, 10) || 0));
 
@@ -90,15 +114,18 @@ const need = (cond, msg) => { if (!cond) throw new HttpError(400, msg); };
 
 function stats(from, to) {
   const s = db.prepare(`SELECT COUNT(*) sessions, COALESCE(SUM(minutes),0) minutes,
+    COALESCE(SUM(CASE WHEN study = 1 THEN minutes END),0) studyMinutes, COALESCE(SUM(study),0) studySessions,
     COUNT(DISTINCT day) days FROM sessions WHERE day BETWEEN ? AND ?`).get(from, to);
+  const sources = db.prepare(`SELECT source, COUNT(*) sessions, SUM(minutes) minutes FROM sessions
+    WHERE study = 1 AND source != '' AND day BETWEEN ? AND ? GROUP BY source ORDER BY MAX(day) DESC LIMIT 20`).all(from, to);
   const byMedium = db.prepare(`SELECT medium, unit, SUM(count) count, SUM(minutes) minutes, COUNT(*) sessions
     FROM sessions WHERE day BETWEEN ? AND ? GROUP BY medium, unit ORDER BY minutes DESC`).all(from, to);
-  return { ...s, byMedium };
+  return { ...s, byMedium, sources };
 }
 
 // ---- API ----
 const routes = [];
-const route = (method, pattern, fn) => routes.push({ method, re: new RegExp('^' + pattern + '$'), fn });
+const route = (method, pattern, fn, opts = {}) => routes.push({ method, re: new RegExp('^' + pattern + '$'), fn, raw: opts.raw });
 
 route('GET', '/api/today', ({ q }) => {
   const day = q.get('day'); need(DAY.test(day || ''), 'day');
@@ -109,9 +136,10 @@ route('GET', '/api/today', ({ q }) => {
   return {
     day, plan: lastPlan, constraint: row?.constraint_text ?? '',
     checklist: checklist(day),
-    sessions: db.prepare('SELECT * FROM sessions WHERE day = ? ORDER BY id').all(day),
+    sessions: withPhotos(db.prepare('SELECT * FROM sessions WHERE day = ? ORDER BY id').all(day)),
     monthDays: db.prepare('SELECT DISTINCT day FROM sessions WHERE day LIKE ? ORDER BY day').all(month + '-%').map((r) => r.day),
     mediums: getSetting('mediums'), constraints: getSetting('constraints'),
+    reminder: { ...DEFAULTS.reminder, ...getSetting('reminder') },
   };
 });
 
@@ -130,19 +158,60 @@ route('PUT', '/api/days/(\\d{4}-\\d{2}-\\d{2})/checks/(\\d+)', ({ m, body }) => 
 
 route('GET', '/api/sessions', ({ q }) => {
   const from = q.get('from') || '0000-00-00', to = q.get('to') || '9999-99-99';
-  return db.prepare('SELECT * FROM sessions WHERE day BETWEEN ? AND ? ORDER BY day DESC, id DESC LIMIT 500').all(from, to);
+  return withPhotos(db.prepare('SELECT * FROM sessions WHERE day BETWEEN ? AND ? ORDER BY day DESC, id DESC LIMIT 500').all(from, to));
 });
 
 route('POST', '/api/sessions', ({ body }) => {
   need(DAY.test(body.day || ''), 'day'); need(str(body.medium), 'medium');
-  const r = db.prepare(`INSERT INTO sessions (day, medium, minutes, count, unit, constraint_text, note, preflight)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(body.day, str(body.medium, 60), int(body.minutes), int(body.count),
-    str(body.unit, 40), str(body.constraint, 300), str(body.note), body.preflight ? 1 : 0);
+  // study = the block included learning from a reference (video, book, tutorial); source says which one.
+  const r = db.prepare(`INSERT INTO sessions (day, medium, minutes, count, unit, constraint_text, note, preflight, study, source)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(body.day, str(body.medium, 60), int(body.minutes), int(body.count),
+    str(body.unit, 40), str(body.constraint, 300), str(body.note), body.preflight ? 1 : 0,
+    body.study ? 1 : 0, body.study ? str(body.source, 500) : '');
   return db.prepare('SELECT * FROM sessions WHERE id = ?').get(r.lastInsertRowid);
 });
 
+// Recent study sources, for the form's suggestions.
+route('GET', '/api/sources', () => db.prepare(`SELECT source FROM sessions WHERE source != ''
+  GROUP BY source ORDER BY MAX(id) DESC LIMIT 30`).all().map((r) => r.source));
+
 route('DELETE', '/api/sessions/(\\d+)', ({ m }) => {
+  // A session's photos stay in the gallery as loose photos for that day.
+  db.prepare('UPDATE photos SET session_id = NULL WHERE session_id = ?').run(Number(m[1]));
   db.prepare('DELETE FROM sessions WHERE id = ?').run(Number(m[1])); return { ok: true };
+});
+
+// ---- photos: raw image body (the browser resizes first), stored as files next to the DB ----
+const IMAGE_TYPES = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
+const sniff = (b) => (b[0] === 0xff && b[1] === 0xd8 ? 'image/jpeg'
+  : b.subarray(0, 4).toString('hex') === '89504e47' ? 'image/png'
+  : b.subarray(0, 4).toString() === 'RIFF' && b.subarray(8, 12).toString() === 'WEBP' ? 'image/webp' : null);
+
+route('POST', '/api/photos', ({ q, raw }) => {
+  const day = q.get('day'); need(DAY.test(day || ''), 'day');
+  const mime = sniff(raw || Buffer.alloc(0)); need(mime, 'not a JPEG, PNG or WebP image');
+  const sid = q.get('session_id') ? Number(q.get('session_id')) : null;
+  if (sid) need(db.prepare('SELECT 1 FROM sessions WHERE id = ?').get(sid), 'session');
+  const file = `${day}-${crypto.randomBytes(6).toString('hex')}.${IMAGE_TYPES[mime]}`;
+  fs.writeFileSync(path.join(PHOTO_DIR, file), raw);
+  const r = db.prepare('INSERT INTO photos (day, session_id, file, mime, size, caption) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(day, sid, file, mime, raw.length, str(q.get('caption'), 300));
+  return db.prepare('SELECT id, session_id, day, caption FROM photos WHERE id = ?').get(r.lastInsertRowid);
+}, { raw: 12e6 });
+
+route('GET', '/api/photos', ({ q }) => db.prepare(`SELECT p.id, p.session_id, p.day, p.caption, s.medium, s.count, s.unit, s.note
+  FROM photos p LEFT JOIN sessions s ON s.id = p.session_id WHERE p.day BETWEEN ? AND ? ORDER BY p.day DESC, p.id DESC LIMIT 1000`)
+  .all(q.get('from') || '0000-00-00', q.get('to') || '9999-99-99'));
+
+route('PATCH', '/api/photos/(\\d+)', ({ m, body }) => {
+  if ('caption' in body) db.prepare('UPDATE photos SET caption = ? WHERE id = ?').run(str(body.caption, 300), Number(m[1]));
+  return db.prepare('SELECT id, session_id, day, caption FROM photos WHERE id = ?').get(Number(m[1])) ?? {};
+});
+
+route('DELETE', '/api/photos/(\\d+)', ({ m }) => {
+  const row = db.prepare('SELECT file FROM photos WHERE id = ?').get(Number(m[1]));
+  if (row) { db.prepare('DELETE FROM photos WHERE id = ?').run(Number(m[1])); fs.rmSync(path.join(PHOTO_DIR, row.file), { force: true }); }
+  return { ok: true };
 });
 
 route('GET', '/api/ideas', ({ q }) => {
@@ -205,6 +274,7 @@ route('GET', '/api/stats', ({ q }) => stats(q.get('from') || '0000-00-00', q.get
 route('GET', '/api/settings', () => ({
   checklist: db.prepare('SELECT id, text FROM checklist_items WHERE active = 1 ORDER BY position').all(),
   mediums: getSetting('mediums'), constraints: getSetting('constraints'),
+  reminder: { ...DEFAULTS.reminder, ...getSetting('reminder') }, reminderConfigured: !!(NTFY_URL && NTFY_TOKEN),
 }));
 
 route('PUT', '/api/settings', ({ body }) => {
@@ -214,6 +284,13 @@ route('PUT', '/api/settings', ({ body }) => {
     const mediums = list(body.mediums, 60), constraints = list(body.constraints, 300);
     if (mediums) db.prepare("UPDATE settings SET value = ? WHERE key = 'mediums'").run(JSON.stringify(mediums));
     if (constraints) db.prepare("UPDATE settings SET value = ? WHERE key = 'constraints'").run(JSON.stringify(constraints));
+    if (body.reminder && typeof body.reminder === 'object') {
+      const r = body.reminder;
+      need(/^([01]\d|2[0-3]):[0-5]\d$/.test(r.time || ''), 'reminder time');
+      const days = Array.isArray(r.days) ? [...new Set(r.days.map(Number).filter((d) => d >= 0 && d <= 6))] : DEFAULTS.reminder.days;
+      db.prepare("UPDATE settings SET value = ? WHERE key = 'reminder'")
+        .run(JSON.stringify({ enabled: !!r.enabled, time: r.time, days, skipIfPracticed: !!r.skipIfPracticed }));
+    }
     if (Array.isArray(body.checklist)) {
       // Items keep their id when the text is unchanged, so past days' checks stay attached.
       // Removed items are deactivated, not deleted.
@@ -232,11 +309,51 @@ route('PUT', '/api/settings', ({ body }) => {
 
 route('GET', '/api/export', () => {
   const out = {};
-  for (const t of ['ideas', 'sessions', 'checklist_items', 'checks', 'days', 'reviews', 'settings']) {
+  for (const t of ['ideas', 'sessions', 'checklist_items', 'checks', 'days', 'reviews', 'settings', 'photos']) {
     out[t] = db.prepare(`SELECT * FROM ${t}`).all();
   }
   return out;
 });
+
+// ---- daily reminder via ntfy ----
+// Checked every 30 s in the pod's local time (TZ). Fires once per day, at or up to an hour after the set
+// time, so a pod restart later in the evening doesn't send a stale nudge.
+const localDay = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+async function sendReminder(test = false) {
+  if (!NTFY_URL || !NTFY_TOKEN) throw new HttpError(400, 'ntfy is not configured on the server');
+  const day = localDay();
+  const plan = db.prepare("SELECT plan FROM days WHERE day <= ? AND plan != '' ORDER BY day DESC LIMIT 1").get(day)?.plan;
+  const constraint = db.prepare('SELECT constraint_text FROM days WHERE day = ?').get(day)?.constraint_text;
+  const body = [plan || 'Time for a small creative session. 10 minutes counts.', constraint ? `Constraint: ${constraint}` : '']
+    .filter(Boolean).join('\n');
+  const headers = { Authorization: `Bearer ${NTFY_TOKEN}`, Title: test ? 'Spark (test)' : 'Spark: your if-then time', Tags: 'zap' };
+  if (APP_URL) headers.Click = APP_URL;
+  const res = await fetch(NTFY_URL, { method: 'POST', headers, body, signal: AbortSignal.timeout(10000) });
+  if (!res.ok) throw new HttpError(502, `ntfy answered ${res.status}`);
+}
+
+let reminderBusy = false;
+async function reminderTick() {
+  if (reminderBusy || !NTFY_URL || !NTFY_TOKEN) return;
+  const r = { ...DEFAULTS.reminder, ...getSetting('reminder') };
+  const now = new Date(), day = localDay(now);
+  if (!r.enabled || !r.days.includes(now.getDay())) return;
+  const [h, m] = r.time.split(':').map(Number);
+  const late = now.getHours() * 60 + now.getMinutes() - (h * 60 + m);
+  if (late < 0 || late > 60) return;
+  if (db.prepare("SELECT value FROM settings WHERE key = 'reminder_sent'").get()?.value === JSON.stringify(day)) return;
+  if (r.skipIfPracticed && db.prepare('SELECT 1 FROM sessions WHERE day = ?').get(day)) return;
+  reminderBusy = true;
+  try {
+    await sendReminder();
+    db.prepare("INSERT INTO settings (key, value) VALUES ('reminder_sent', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(JSON.stringify(day));
+    console.log(`reminder sent for ${day}`);
+  } catch (e) { console.error('reminder failed:', e.message); } finally { reminderBusy = false; }
+}
+setInterval(reminderTick, 30000).unref();
+
+route('POST', '/api/reminder/test', async () => { await sendReminder(true); return { ok: true }; });
 
 // ---- server ----
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -249,11 +366,13 @@ function send(res, status, body, type = 'application/json; charset=utf-8') {
   res.end(type.startsWith('application/json') ? JSON.stringify(body) : body);
 }
 
-function readBody(req) {
+function readBody(req, rawLimit) {
   return new Promise((resolve, reject) => {
+    const limit = rawLimit || 1e6;
     let size = 0; const chunks = [];
-    req.on('data', (c) => { size += c.length; if (size > 1e6) { reject(new HttpError(413, 'too large')); req.destroy(); } else chunks.push(c); });
+    req.on('data', (c) => { size += c.length; if (size > limit) { reject(new HttpError(413, 'too large')); req.destroy(); } else chunks.push(c); });
     req.on('end', () => {
+      if (rawLimit) return resolve(Buffer.concat(chunks));
       if (!chunks.length) return resolve({});
       try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { reject(new HttpError(400, 'bad json')); }
     });
@@ -268,13 +387,25 @@ const server = http.createServer(async (req, res) => {
   if (!url.pathname.startsWith(BASE + '/')) return send(res, 404, { error: 'not found' });
   const p = url.pathname.slice(BASE.length);
 
+  const photo = req.method === 'GET' && p.match(/^\/api\/photos\/(\d+)\/file$/);
+  if (photo) {
+    const row = db.prepare('SELECT file, mime FROM photos WHERE id = ?').get(Number(photo[1]));
+    if (!row) return send(res, 404, { error: 'not found' });
+    return fs.readFile(path.join(PHOTO_DIR, row.file), (err, data) => {
+      if (err) return send(res, 404, { error: 'not found' });
+      res.writeHead(200, { 'Content-Type': row.mime, 'Cache-Control': 'private, max-age=31536000, immutable', 'X-Content-Type-Options': 'nosniff' });
+      res.end(data);
+    });
+  }
+
   if (p.startsWith('/api/')) {
     for (const r of routes) {
       if (r.method !== req.method) continue;
       const m = p.match(r.re); if (!m) continue;
       try {
-        const body = ['POST', 'PUT', 'PATCH'].includes(req.method) ? await readBody(req) : {};
-        return send(res, 200, r.fn({ m, q: url.searchParams, body }));
+        const hasBody = ['POST', 'PUT', 'PATCH'].includes(req.method);
+        const data = hasBody ? await readBody(req, r.raw) : {};
+        return send(res, 200, await r.fn({ m, q: url.searchParams, body: r.raw ? {} : data, raw: r.raw ? data : null }));
       } catch (e) {
         if (!e.status) console.error(e);
         return send(res, e.status || 500, { error: e.status ? e.message : 'server error' });

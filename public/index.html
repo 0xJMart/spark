@@ -5,27 +5,44 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Spark</title>
   <meta name="description" content="Daily creative practice: pre-flight, constraint, short session, log.">
-  <meta name="theme-color" content="#16141a">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f7f4ef" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#16141a" media="(prefers-color-scheme: dark)">
+  <!-- iOS home-screen app: full-screen, content draws under a translucent status bar (padded via safe-area insets) -->
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Spark">
+  <meta name="format-detection" content="telephone=no">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <header class="top">
-    <a class="brand" href="#/today"><img src="icon.svg" alt="" width="22" height="22"><span>Spark</span></a>
-    <nav>
-      <a href="#/today" data-nav="today">Today</a>
-      <a href="#/ideas" data-nav="ideas">Ideas</a>
-      <a href="#/log" data-nav="log">Log</a>
-      <a href="#/week" data-nav="week">Week</a>
-      <a href="#/settings" data-nav="settings" aria-label="Settings">⚙</a>
+    <a class="brand" href="#/today" aria-label="Spark, go to Today"><img src="icon.svg" alt="" width="28" height="28"><span>Spark</span></a>
+
+    <form class="capture" id="capture" autocomplete="off" aria-label="Quick idea capture">
+      <input id="capture-input" placeholder="Got an idea? Jot it down" maxlength="500" aria-label="Capture an idea" enterkeyhint="done" autocapitalize="sentences">
+      <button type="submit">Save</button>
+    </form>
+
+    <nav class="tabs" aria-label="Main">
+      <a href="#/today" data-nav="today">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4.5 13.5H11L10 22l8.5-11.5H12z"/></svg><span>Today</span></a>
+      <a href="#/ideas" data-nav="ideas">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18h6M10 21.5h4M12 2.5a6.5 6.5 0 0 0-3.9 11.7c.6.5.9 1.1.9 1.8v.5h6V16c0-.7.3-1.3.9-1.8A6.5 6.5 0 0 0 12 2.5z"/></svg><span>Ideas</span></a>
+      <a href="#/log" data-nav="log">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></svg><span>Log</span></a>
+      <a href="#/gallery" data-nav="gallery">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="9" cy="9.5" r="1.8"/><path d="m4 17 5-4.5 4 3.5 2.5-2 4.5 4"/></svg><span>Gallery</span></a>
+      <a href="#/week" data-nav="week">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M3.5 10h17M8 2.5v4M16 2.5v4"/></svg><span>Week</span></a>
+      <a href="#/settings" data-nav="settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2.2"/><circle cx="10" cy="17" r="2.2"/></svg><span>Settings</span></a>
     </nav>
   </header>
-
-  <form class="capture" id="capture" autocomplete="off">
-    <input id="capture-input" placeholder="Idea? Type it, hit Enter. Judge it later." maxlength="500" aria-label="Capture an idea">
-    <button type="submit">Save</button>
-  </form>
 
   <main id="view" tabindex="-1"></main>
   <div id="toast" role="status" aria-live="polite"></div>
