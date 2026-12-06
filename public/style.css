@@ -389,6 +389,19 @@ button.big { min-height: 56px; padding: 0 var(--s6); font-size: 1.125rem; border
 .form-actions .primary { min-width: 8rem; }
 .form-actions a { display: inline-flex; align-items: center; min-height: var(--tap); }
 
+/* ---------- weekly review banner (Today) ---------- */
+.review-banner {
+  display: flex; align-items: center; gap: var(--s3); margin-bottom: var(--s4); padding: var(--s3) var(--s4);
+  min-height: var(--tap); border-radius: var(--radius); border: 1px solid var(--accent);
+  background: var(--accent-soft); color: var(--text); text-decoration: none;
+}
+.review-banner:hover { box-shadow: var(--shadow); }
+.review-banner .rb-icon { font-size: 1.25rem; flex: none; }
+.review-banner .rb-text { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.review-banner .rb-text span { font-size: .875rem; color: var(--muted); }
+.review-banner strong { color: var(--accent-text); }
+.review-banner .rb-go { color: var(--accent-text); font-size: 1.25rem; flex: none; }
+
 /* ---------- photos: session thumbnails + gallery ---------- */
 .thumbs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: var(--s2); }
 .thumbs > .thumb, .thumbs > .add { width: 64px; height: 64px; flex: none; }

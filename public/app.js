@@ -155,6 +155,11 @@ async function renderToday() {
       <h1>${esc(fmtDay(day))}</h1>
       <p class="sub">Small, short, and stop while it's still fun.</p>
     </header>
+    ${t.reviewDue ? `<a class="review-banner" href="#/week?w=${t.reviewDue.week}">
+      <span class="rb-icon" aria-hidden="true">🔍</span>
+      <span class="rb-text"><strong>Your week's ready to review</strong>
+        <span>${t.reviewDue.days} day${t.reviewDue.days === 1 ? '' : 's'} · ${t.reviewDue.sessions} session${t.reviewDue.sessions === 1 ? '' : 's'} · ${fmtMin(t.reviewDue.minutes)}${t.reviewDue.made ? ` · ${t.reviewDue.made} made` : ''}. About 15 minutes.</span></span>
+      <span class="rb-go" aria-hidden="true">→</span></a>` : ''}
 
     <section class="card step">
       <h2><span class="step-n" aria-hidden="true">1</span>Pre-flight <span class="pill ${ready ? 'done' : ''}" id="pf-count">${done}/${all}</span></h2>
@@ -549,6 +554,9 @@ async function renderGallery() {
 
 // ---- Week ----
 async function renderWeek() {
+  // #/week?w=YYYY-MM-DD (from the review banner or push) jumps to that week.
+  const w0 = new URLSearchParams(location.hash.split('?')[1] || '').get('w');
+  if (w0 && /^\d{4}-\d{2}-\d{2}$/.test(w0)) { store.set('week', monday(w0)); history.replaceState(null, '', '#/week'); }
   const start = store.get('week', monday(today()));
   const [w, ideas] = await Promise.all([api('GET', 'weeks/' + start), api('GET', 'ideas')]);
   const candidates = ideas.filter((i) => i.status === 'seed' || i.id === w.review.picked_idea_id)
@@ -581,7 +589,8 @@ async function renderWeek() {
     </section>
     <section class="card">
       <h2>Reflection</h2>
-      <textarea id="notes" aria-label="Reflection" placeholder="What showed up again? What was fun? What would you try next week?">${esc(w.review.notes)}</textarea>
+      <p class="hint" style="margin:0 0 .75rem">Look at the gallery, read your notes in a row, then three lines. Saving this clears the review reminder.</p>
+      <textarea id="notes" aria-label="Reflection" placeholder="Got better at: …&#10;Keeps going wrong: …&#10;Next week's focus: …">${esc(w.review.notes)}</textarea>
     </section>`;
 
   const shift = (n) => { store.set('week', addDays(start, 7 * n)); renderWeek(); };
@@ -609,6 +618,16 @@ async function renderSettings() {
         <div class="row"><button type="button" id="rem-test" ${s.reminderConfigured ? '' : 'disabled'}>Send a test</button>
           <span class="hint" style="margin:0">Arrives in ntfy on the <strong>homelab</strong> topic, with your if-then plan and today's constraint.</span></div>
       </section>
+      <section class="card"><h2>Weekly review</h2>
+        <label class="switch"><input type="checkbox" id="rev-on" ${s.review.enabled ? 'checked' : ''}><span>Remind me to review my week (push + a banner on Today until I write the reflection)</span></label>
+        <div class="rem-grid">
+          <div><label for="rev-day">Day</label><select id="rev-day">${[0, 1, 2, 3, 4, 5, 6].map((d) =>
+            `<option value="${d}" ${d === s.review.day ? 'selected' : ''}>${['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][d]}</option>`).join('')}</select></div>
+          <div><label for="rev-time">Time</label><input type="time" id="rev-time" value="${esc(s.review.time)}" required></div>
+        </div>
+        <p class="hint">Saturday or Sunday reviews the week that's ending; a weekday reviews last week.</p>
+        <div class="row"><button type="button" id="rev-test" ${s.reminderConfigured ? '' : 'disabled'}>Send a test</button></div>
+      </section>
       <section class="card"><h2><label for="checklist">Pre-flight checklist</label></h2>
         <textarea id="checklist" rows="6">${esc(s.checklist.map((c) => c.text).join('\n'))}</textarea>
         <p class="hint">One per line. Keep it short: friction you remove, not chores you add.</p></section>
@@ -625,12 +644,14 @@ async function renderSettings() {
   const lines = (id) => $('#' + id).value.split('\n').map((x) => x.trim()).filter(Boolean);
   $$('.chip.day').forEach((b) => b.addEventListener('click', () => b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true'))));
   $('#rem-test').addEventListener('click', async () => { await api('POST', 'reminder/test'); toast('Test sent. Check your phone.'); });
+  $('#rev-test').addEventListener('click', async () => { await api('POST', 'review/test'); toast('Test sent. Check your phone.'); });
   $('#settings').addEventListener('submit', async (e) => {
     e.preventDefault();
     await api('PUT', 'settings', {
       checklist: lines('checklist'), mediums: lines('mediums'), constraints: lines('constraints'), areas: lines('areas'),
       reminder: { enabled: $('#rem-on').checked, time: $('#rem-time').value, skipIfPracticed: $('#rem-skip').checked,
         days: $$('.chip.day').filter((b) => b.getAttribute('aria-pressed') === 'true').map((b) => Number(b.dataset.day)) },
+      review: { enabled: $('#rev-on').checked, day: Number($('#rev-day').value), time: $('#rev-time').value },
     });
     toast('Settings saved');
   });

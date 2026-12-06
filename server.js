@@ -80,7 +80,9 @@ if (!ideaCols.includes('areas')) db.exec("ALTER TABLE ideas ADD COLUMN areas TEX
 if (!sessionCols.includes('source')) db.exec("ALTER TABLE sessions ADD COLUMN source TEXT NOT NULL DEFAULT ''");
 
 DEFAULTS.reminder = { enabled: false, time: '19:00', days: [1, 2, 3, 4, 5, 6, 0], skipIfPracticed: true };
-for (const key of ['mediums', 'constraints', 'reminder', 'areas']) {
+// Weekly review nudge: push on this weekday/time, and a banner on Today until the week has a reflection.
+DEFAULTS.review = { enabled: true, day: 0, time: '19:00' };
+for (const key of ['mediums', 'constraints', 'reminder', 'areas', 'review']) {
   db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)').run(key, JSON.stringify(DEFAULTS[key]));
 }
 
@@ -144,6 +146,7 @@ route('GET', '/api/today', ({ q }) => {
     monthDays: db.prepare('SELECT DISTINCT day FROM sessions WHERE day LIKE ? ORDER BY day').all(month + '-%').map((r) => r.day),
     mediums: getSetting('mediums'), constraints: getSetting('constraints'),
     reminder: { ...DEFAULTS.reminder, ...getSetting('reminder') },
+    reviewDue: reviewDue(),
   };
 });
 
@@ -301,6 +304,7 @@ route('GET', '/api/settings', () => ({
   checklist: db.prepare('SELECT id, text FROM checklist_items WHERE active = 1 ORDER BY position').all(),
   mediums: getSetting('mediums'), constraints: getSetting('constraints'), areas: getSetting('areas'),
   reminder: { ...DEFAULTS.reminder, ...getSetting('reminder') }, reminderConfigured: !!(NTFY_URL && NTFY_TOKEN),
+  review: { ...DEFAULTS.review, ...getSetting('review') },
 }));
 
 route('PUT', '/api/settings', ({ body }) => {
@@ -317,6 +321,12 @@ route('PUT', '/api/settings', ({ body }) => {
       const days = Array.isArray(r.days) ? [...new Set(r.days.map(Number).filter((d) => d >= 0 && d <= 6))] : DEFAULTS.reminder.days;
       db.prepare("UPDATE settings SET value = ? WHERE key = 'reminder'")
         .run(JSON.stringify({ enabled: !!r.enabled, time: r.time, days, skipIfPracticed: !!r.skipIfPracticed }));
+    }
+    if (body.review && typeof body.review === 'object') {
+      const r = body.review, day = Number(r.day);
+      need(/^([01]\d|2[0-3]):[0-5]\d$/.test(r.time || ''), 'review time');
+      need(Number.isInteger(day) && day >= 0 && day <= 6, 'review day');
+      db.prepare("UPDATE settings SET value = ? WHERE key = 'review'").run(JSON.stringify({ enabled: !!r.enabled, day, time: r.time }));
     }
     if (Array.isArray(body.checklist)) {
       // Items keep their id when the text is unchanged, so past days' checks stay attached.
@@ -347,17 +357,24 @@ route('GET', '/api/export', () => {
 // time, so a pod restart later in the evening doesn't send a stale nudge.
 const localDay = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 
-async function sendReminder(test = false) {
+async function push({ title, body, click, tags = 'zap' }) {
   if (!NTFY_URL || !NTFY_TOKEN) throw new HttpError(400, 'ntfy is not configured on the server');
+  const headers = { Authorization: `Bearer ${NTFY_TOKEN}`, Title: title, Tags: tags };
+  if (APP_URL) headers.Click = APP_URL + (click || '');
+  const res = await fetch(NTFY_URL, { method: 'POST', headers, body, signal: AbortSignal.timeout(10000) });
+  if (!res.ok) throw new HttpError(502, `ntfy answered ${res.status}`);
+}
+const setMark = (key, value) => db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+  .run(key, JSON.stringify(value));
+const getMark = (key) => db.prepare('SELECT value FROM settings WHERE key = ?').get(key)?.value;
+
+async function sendReminder(test = false) {
   const day = localDay();
   const plan = db.prepare("SELECT plan FROM days WHERE day <= ? AND plan != '' ORDER BY day DESC LIMIT 1").get(day)?.plan;
   const constraint = db.prepare('SELECT constraint_text FROM days WHERE day = ?').get(day)?.constraint_text;
   const body = [plan || 'Time for a small creative session. 10 minutes counts.', constraint ? `Constraint: ${constraint}` : '']
     .filter(Boolean).join('\n');
-  const headers = { Authorization: `Bearer ${NTFY_TOKEN}`, Title: test ? 'Spark (test)' : 'Spark: your if-then time', Tags: 'zap' };
-  if (APP_URL) headers.Click = APP_URL;
-  const res = await fetch(NTFY_URL, { method: 'POST', headers, body, signal: AbortSignal.timeout(10000) });
-  if (!res.ok) throw new HttpError(502, `ntfy answered ${res.status}`);
+  await push({ title: test ? 'Spark (test)' : 'Spark: your if-then time', body });
 }
 
 let reminderBusy = false;
@@ -369,18 +386,64 @@ async function reminderTick() {
   const [h, m] = r.time.split(':').map(Number);
   const late = now.getHours() * 60 + now.getMinutes() - (h * 60 + m);
   if (late < 0 || late > 60) return;
-  if (db.prepare("SELECT value FROM settings WHERE key = 'reminder_sent'").get()?.value === JSON.stringify(day)) return;
+  if (getMark('reminder_sent') === JSON.stringify(day)) return;
   if (r.skipIfPracticed && db.prepare('SELECT 1 FROM sessions WHERE day = ?').get(day)) return;
   reminderBusy = true;
   try {
     await sendReminder();
-    db.prepare("INSERT INTO settings (key, value) VALUES ('reminder_sent', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(JSON.stringify(day));
+    setMark('reminder_sent', day);
     console.log(`reminder sent for ${day}`);
   } catch (e) { console.error('reminder failed:', e.message); } finally { reminderBusy = false; }
 }
-setInterval(reminderTick, 30000).unref();
+
+// ---- weekly review ----
+// Review day Sat/Sun reviews the current week (Mon-Sun); Mon-Fri reviews the week before. The review is "due"
+// from that day's set time for 4 days, while the week has 2+ practice days but no reflection yet.
+const mondayOf = (day) => { const d = new Date(day + 'T12:00:00'); return addDays(day, -((d.getDay() + 6) % 7)); };
+function reviewWindow(now = new Date()) {
+  const r = { ...DEFAULTS.review, ...getSetting('review') };
+  if (!r.enabled) return null;
+  const offset = r.day === 0 ? 6 : r.day === 6 ? 5 : r.day + 6; // days from the reviewed week's Monday
+  for (const back of [0, 7, 14]) {
+    const week = addDays(mondayOf(localDay(now)), -back);
+    const due = new Date(`${addDays(week, offset)}T${r.time}:00`); // local time (TZ)
+    if (now >= due && now - due < 4 * 864e5) return { week, due };
+  }
+  return null;
+}
+function reviewDue(now = new Date()) {
+  const w = reviewWindow(now); if (!w) return null;
+  if (db.prepare("SELECT 1 FROM reviews WHERE week = ? AND notes != ''").get(w.week)) return null;
+  const s = stats(w.week, addDays(w.week, 6));
+  if (s.days < 2) return null; // a one-day "week" (e.g. you started on a Sunday) isn't worth a review
+  return { week: w.week, days: s.days, sessions: s.sessions, minutes: s.minutes,
+    made: s.byMedium.reduce((a, m) => a + m.count, 0) };
+}
+const fmtMin = (m) => (m >= 60 ? `${Math.floor(m / 60)}h${m % 60 ? ' ' + (m % 60) + 'm' : ''}` : `${m}m`);
+async function sendReview(test = false) {
+  const d = reviewDue() || (test ? { week: mondayOf(localDay()), ...stats(mondayOf(localDay()), localDay()), made: 0 } : null);
+  if (!d) throw new HttpError(400, 'nothing to review');
+  const label = new Date(d.week + 'T12:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  await push({
+    title: test ? 'Spark (test): week review' : 'Spark: week review',
+    body: `Week of ${label}: ${d.days} day${d.days === 1 ? '' : 's'} · ${d.sessions} session${d.sessions === 1 ? '' : 's'} · ${fmtMin(d.minutes)}`
+      + `${d.made ? ` · ${d.made} things made` : ''}.\n15 minutes: look at the gallery, spot patterns, write 3 lines.`,
+    click: `#/week?w=${d.week}`, tags: 'mag',
+  });
+}
+let reviewBusy = false;
+async function reviewTick() {
+  if (reviewBusy || !NTFY_URL || !NTFY_TOKEN) return;
+  const now = new Date(), w = reviewWindow(now);
+  if (!w || now - w.due > 60 * 60e3 || getMark('review_sent') === JSON.stringify(w.week) || !reviewDue(now)) return;
+  reviewBusy = true;
+  try { await sendReview(); setMark('review_sent', w.week); console.log(`review nudge sent for week ${w.week}`); }
+  catch (e) { console.error('review nudge failed:', e.message); } finally { reviewBusy = false; }
+}
+setInterval(() => { reminderTick(); reviewTick(); }, 30000).unref();
 
 route('POST', '/api/reminder/test', async () => { await sendReminder(true); return { ok: true }; });
+route('POST', '/api/review/test', async () => { await sendReview(true); return { ok: true }; });
 
 // ---- server ----
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
