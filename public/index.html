@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Spark</title>
+  <meta name="description" content="Daily creative practice: pre-flight, constraint, short session, log.">
+  <meta name="theme-color" content="#16141a">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="#/today"><img src="icon.svg" alt="" width="22" height="22"><span>Spark</span></a>
+    <nav>
+      <a href="#/today" data-nav="today">Today</a>
+      <a href="#/ideas" data-nav="ideas">Ideas</a>
+      <a href="#/log" data-nav="log">Log</a>
+      <a href="#/week" data-nav="week">Week</a>
+      <a href="#/settings" data-nav="settings" aria-label="Settings">⚙</a>
+    </nav>
+  </header>
+
+  <form class="capture" id="capture" autocomplete="off">
+    <input id="capture-input" placeholder="Idea? Type it, hit Enter. Judge it later." maxlength="500" aria-label="Capture an idea">
+    <button type="submit">Save</button>
+  </form>
+
+  <main id="view" tabindex="-1"></main>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <script src="app.js"></script>
+</body>
+</html>
