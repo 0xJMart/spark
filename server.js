@@ -54,7 +54,9 @@ db.exec(`
 const DEFAULTS = {
   checklist: ['Phone in another room', 'Site blocker / Focus mode on', 'Water + snack nearby',
     'Constraint picked', 'If-then plan written'],
-  mediums: ['Pixel art', 'Sketch', '3D / Blender', 'Animation', 'Music', 'Writing', 'Game design'],
+  mediums: ['Pixel art', 'Sketch', '3D / Blender', 'Animation', 'Music', 'Writing', 'Game design', '3D printing', 'Electronics'],
+  // What kind of project an idea is. Ideas aren't only games: a 3D-printed ESP-NOW tamagotchi is "3D printing" + "Electronics".
+  areas: ['Game', 'Art', '3D printing', 'Electronics', 'Music', 'Writing', 'Software'],
   constraints: [
     '4-colour palette only', '16x16 canvas', '32x32 canvas', 'Silhouettes only: solid black',
     '10 thumbnails in 10 minutes', 'Copy a sprite from a game you love, then change its mood',
@@ -73,10 +75,12 @@ if (!db.prepare('SELECT 1 FROM checklist_items LIMIT 1').get()) {
 // Columns added after v1: create-if-missing so existing DBs migrate in place.
 const sessionCols = db.prepare('PRAGMA table_info(sessions)').all().map((c) => c.name);
 if (!sessionCols.includes('study')) db.exec('ALTER TABLE sessions ADD COLUMN study INTEGER NOT NULL DEFAULT 0');
+const ideaCols = db.prepare('PRAGMA table_info(ideas)').all().map((c) => c.name);
+if (!ideaCols.includes('areas')) db.exec("ALTER TABLE ideas ADD COLUMN areas TEXT NOT NULL DEFAULT '[]'");
 if (!sessionCols.includes('source')) db.exec("ALTER TABLE sessions ADD COLUMN source TEXT NOT NULL DEFAULT ''");
 
 DEFAULTS.reminder = { enabled: false, time: '19:00', days: [1, 2, 3, 4, 5, 6, 0], skipIfPracticed: true };
-for (const key of ['mediums', 'constraints', 'reminder']) {
+for (const key of ['mediums', 'constraints', 'reminder', 'areas']) {
   db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)').run(key, JSON.stringify(DEFAULTS[key]));
 }
 
@@ -214,19 +218,40 @@ route('DELETE', '/api/photos/(\\d+)', ({ m }) => {
   return { ok: true };
 });
 
+const ideaRow = (r) => (r ? { ...r, areas: JSON.parse(r.areas || '[]') } : r);
+const getIdea = (id) => ideaRow(db.prepare('SELECT * FROM ideas WHERE id = ?').get(id));
+const cleanAreas = (v) => {
+  const known = getSetting('areas');
+  return Array.isArray(v) ? [...new Set(v.map((x) => str(x, 60)).filter((x) => known.includes(x)))] : [];
+};
+// "#electronics", "#3dprinting" or a unique prefix like "#3d" in the text picks the matching area(s).
+const slug = (x) => x.toLowerCase().replace(/[^a-z0-9]/g, '');
+const areasFromTags = (text) => {
+  const areas = getSetting('areas');
+  return [...new Set([...text.matchAll(/(?:^|\s)#([\w-]+)/g)].flatMap(([, tag]) => {
+    const t = slug(tag); if (t.length < 2) return [];
+    const exact = areas.filter((a) => slug(a) === t);
+    if (exact.length) return exact;
+    const prefix = areas.filter((a) => slug(a).startsWith(t));
+    return prefix.length === 1 ? prefix : [];
+  }))];
+};
+
 route('GET', '/api/ideas', ({ q }) => {
-  const status = q.get('status'), search = q.get('q');
+  const status = q.get('status'), search = q.get('q'), area = q.get('area');
   let sql = 'SELECT * FROM ideas WHERE 1=1'; const args = [];
+  if (area) { sql += ' AND EXISTS (SELECT 1 FROM json_each(ideas.areas) WHERE value = ?)'; args.push(area); }
   if (status && STATUSES.includes(status)) { sql += ' AND status = ?'; args.push(status); }
   if (status === 'starred') sql += ' AND starred = 1';
   if (search) { sql += ' AND (text LIKE ? OR note LIKE ?)'; args.push(`%${search}%`, `%${search}%`); }
-  return db.prepare(sql + ' ORDER BY id DESC LIMIT 1000').all(...args);
+  return db.prepare(sql + ' ORDER BY id DESC LIMIT 1000').all(...args).map(ideaRow);
 });
 
 route('POST', '/api/ideas', ({ body }) => {
   const text = str(body.text, 500); need(text, 'text');
-  const r = db.prepare('INSERT INTO ideas (text) VALUES (?)').run(text);
-  return db.prepare('SELECT * FROM ideas WHERE id = ?').get(r.lastInsertRowid);
+  const areas = [...new Set([...cleanAreas(body.areas), ...areasFromTags(text)])];
+  const r = db.prepare('INSERT INTO ideas (text, areas) VALUES (?, ?)').run(text, JSON.stringify(areas));
+  return getIdea(r.lastInsertRowid);
 });
 
 route('PATCH', '/api/ideas/(\\d+)', ({ m, body }) => {
@@ -235,8 +260,9 @@ route('PATCH', '/api/ideas/(\\d+)', ({ m, body }) => {
   if ('note' in body) db.prepare('UPDATE ideas SET note = ? WHERE id = ?').run(str(body.note, 10000), id);
   if ('status' in body) { need(STATUSES.includes(body.status), 'status'); db.prepare('UPDATE ideas SET status = ? WHERE id = ?').run(body.status, id); }
   if ('starred' in body) db.prepare('UPDATE ideas SET starred = ? WHERE id = ?').run(body.starred ? 1 : 0, id);
+  if ('areas' in body) db.prepare('UPDATE ideas SET areas = ? WHERE id = ?').run(JSON.stringify(cleanAreas(body.areas)), id);
   db.prepare("UPDATE ideas SET updated_at = datetime('now') WHERE id = ?").run(id);
-  const row = db.prepare('SELECT * FROM ideas WHERE id = ?').get(id);
+  const row = getIdea(id);
   if (!row) throw new HttpError(404, 'not found');
   return row;
 });
@@ -254,7 +280,7 @@ route('GET', '/api/weeks/(\\d{4}-\\d{2}-\\d{2})', ({ m }) => {
     from, to, ...stats(from, to), review,
     practicedDays: db.prepare('SELECT DISTINCT day FROM sessions WHERE day BETWEEN ? AND ?').all(from, to).map((r) => r.day),
     ideasCaptured: db.prepare("SELECT COUNT(*) n FROM ideas WHERE date(created_at, 'localtime') BETWEEN ? AND ?").get(from, to).n,
-    picked: review.picked_idea_id ? db.prepare('SELECT * FROM ideas WHERE id = ?').get(review.picked_idea_id) ?? null : null,
+    picked: review.picked_idea_id ? getIdea(review.picked_idea_id) ?? null : null,
   };
 });
 
@@ -273,7 +299,7 @@ route('GET', '/api/stats', ({ q }) => stats(q.get('from') || '0000-00-00', q.get
 
 route('GET', '/api/settings', () => ({
   checklist: db.prepare('SELECT id, text FROM checklist_items WHERE active = 1 ORDER BY position').all(),
-  mediums: getSetting('mediums'), constraints: getSetting('constraints'),
+  mediums: getSetting('mediums'), constraints: getSetting('constraints'), areas: getSetting('areas'),
   reminder: { ...DEFAULTS.reminder, ...getSetting('reminder') }, reminderConfigured: !!(NTFY_URL && NTFY_TOKEN),
 }));
 
@@ -281,7 +307,8 @@ route('PUT', '/api/settings', ({ body }) => {
   const list = (v, max) => (Array.isArray(v) ? v.map((x) => str(x, max)).filter(Boolean).slice(0, 200) : null);
   db.exec('BEGIN');
   try {
-    const mediums = list(body.mediums, 60), constraints = list(body.constraints, 300);
+    const mediums = list(body.mediums, 60), constraints = list(body.constraints, 300), areas = list(body.areas, 60);
+    if (areas) db.prepare("UPDATE settings SET value = ? WHERE key = 'areas'").run(JSON.stringify(areas));
     if (mediums) db.prepare("UPDATE settings SET value = ? WHERE key = 'mediums'").run(JSON.stringify(mediums));
     if (constraints) db.prepare("UPDATE settings SET value = ? WHERE key = 'constraints'").run(JSON.stringify(constraints));
     if (body.reminder && typeof body.reminder === 'object') {

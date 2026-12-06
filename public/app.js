@@ -118,8 +118,8 @@ $('#capture').addEventListener('submit', async (e) => {
   e.preventDefault();
   const input = $('#capture-input'); const text = input.value.trim();
   if (!text) return;
-  await api('POST', 'ideas', { text });
-  input.value = ''; toast('Idea saved');
+  const saved = await api('POST', 'ideas', { text });
+  input.value = ''; toast(saved.areas?.length ? `Idea saved · ${saved.areas.join(', ')}` : 'Idea saved');
   if (route() === 'ideas') renderIdeas();
 });
 
@@ -394,32 +394,38 @@ const STATUSES = ['seed', 'picked', 'prototyped', 'shelved'];
 async function renderIdeas() {
   const filter = store.get('ideaFilter', 'all');
   const q = store.get('ideaQuery', '');
+  const area = store.get('ideaArea', '');
   const params = new URLSearchParams();
   if (filter !== 'all') params.set('status', filter);
   if (q) params.set('q', q);
-  const ideas = await api('GET', 'ideas?' + params);
+  if (area) params.set('area', area);
+  const [ideas, settings] = await Promise.all([api('GET', 'ideas?' + params), api('GET', 'settings')]);
+  const areas = settings.areas;
 
   view.innerHTML = `
     <header class="page-head">
       <h1>Ideas</h1>
-      <p class="sub">Capture with the bar at the top. Star the ones with "huh, wait" energy.</p>
+      <p class="sub">Games, prints, circuits, anything. Add <span class="tag">#electronics</span> or <span class="tag">#game</span> while typing to tag an area. Star the ones with "huh, wait" energy.</p>
     </header>
     <div class="toolbar">
       <input type="search" id="idea-q" placeholder="Search ideas" aria-label="Search ideas" value="${esc(q)}">
+      <select id="idea-area" aria-label="Filter by area"><option value="">All areas</option>${areas.map((a) =>
+        `<option ${a === area ? 'selected' : ''}>${esc(a)}</option>`).join('')}</select>
       <button id="copy-md" title="Copy as Markdown for the vault Idea-Log">Copy as MD</button>
     </div>
     <div class="chips filters" role="group" aria-label="Filter ideas">${['all', 'starred', ...STATUSES].map((f) =>
       `<button class="chip" data-filter="${f}" aria-pressed="${f === filter}">${f[0].toUpperCase() + f.slice(1)}</button>`).join('')}</div>
     <section class="card">
-      ${ideas.length ? `<ul class="list">${ideas.map(ideaItem).join('')}</ul>` : `<p class="empty-state">${q || filter !== 'all' ? '<strong>No matches</strong>Try another filter or search.' : '<strong>No ideas yet</strong>Quantity first: type anything into the bar at the top. Sort it out later.'}</p>`}
+      ${ideas.length ? `<ul class="list">${ideas.map((i) => ideaItem(i, areas)).join('')}</ul>` : `<p class="empty-state">${q || area || filter !== 'all' ? '<strong>No matches</strong>Try another filter or search.' : '<strong>No ideas yet</strong>Quantity first: type anything into the bar at the top. Sort it out later.'}</p>`}
     </section>`;
 
   $$('[data-filter]').forEach((b) => b.addEventListener('click', () => { store.set('ideaFilter', b.dataset.filter); renderIdeas(); }));
+  $('#idea-area').addEventListener('change', (e) => { store.set('ideaArea', e.target.value); renderIdeas(); });
   let qt; $('#idea-q').addEventListener('input', (e) => {
     clearTimeout(qt); qt = setTimeout(() => { store.set('ideaQuery', e.target.value.trim()); renderIdeas().then(() => { const i = $('#idea-q'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }); }, 250);
   });
   $('#copy-md').addEventListener('click', async () => {
-    const md = ideas.map((i) => `- [${i.created_at.slice(0, 10)}] **${i.text}**${i.starred ? ' ⭐' : ''} · ${i.status} · spark`).join('\n');
+    const md = ideas.map((i) => `- [${i.created_at.slice(0, 10)}] **${i.text}**${i.starred ? ' ⭐' : ''}${i.areas.length ? ' · ' + i.areas.join(', ') : ''} · ${i.status} · spark`).join('\n');
     try { await navigator.clipboard.writeText(md); toast(`Copied ${ideas.length} idea${ideas.length === 1 ? '' : 's'}`); } catch { toast('Clipboard blocked'); }
   });
   $$('.idea').forEach((li) => {
@@ -432,13 +438,20 @@ async function renderIdeas() {
       await api('PATCH', 'ideas/' + id, { status: e.target.value }); li.classList.toggle('status-picked', e.target.value === 'picked'); toast('Updated');
     });
     $('textarea', li).addEventListener('change', async (e) => { await api('PATCH', 'ideas/' + id, { note: e.target.value }); toast('Note saved'); });
+    $$('[data-area]', li).forEach((b) => b.addEventListener('click', async () => {
+      b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true'));
+      const picked = $$('[data-area]', li).filter((x) => x.getAttribute('aria-pressed') === 'true').map((x) => x.dataset.area);
+      const saved = await api('PATCH', 'ideas/' + id, { areas: picked });
+      $('.area-pills', li).innerHTML = areaPills(saved.areas);
+    }));
     $('[data-del]', li).addEventListener('click', async () => {
       if (!confirm('Delete this idea? Shelving keeps it for parts.')) return;
       await api('DELETE', 'ideas/' + id); renderIdeas();
     });
   });
 }
-function ideaItem(i) {
+const areaPills = (list) => list.map((a) => `<span class="pill area">${esc(a)}</span>`).join('');
+function ideaItem(i, areas) {
   return `<li class="idea ${i.status === 'picked' ? 'status-picked' : ''}" data-id="${i.id}">
     <button class="ghost star icon" aria-pressed="${!!i.starred}" aria-label="Star">★</button>
     <div class="body">
@@ -446,9 +459,12 @@ function ideaItem(i) {
       <div class="idea-meta">
         <span>${esc(fmtDay(i.created_at.slice(0, 10), { month: 'short', day: 'numeric' }))}</span>
         <select aria-label="Status">${STATUSES.map((s) => `<option ${s === i.status ? 'selected' : ''}>${s}</option>`).join('')}</select>
+        <span class="area-pills">${areaPills(i.areas)}</span>
       </div>
-      <details><summary>${i.note ? 'Note' : 'Add a note'}</summary>
-        <textarea maxlength="10000" placeholder="Core verb? What would the 5-minute prototype be?">${esc(i.note)}</textarea>
+      <details><summary>${i.note ? 'Note and areas' : 'Add a note or area'}</summary>
+        <div class="chips area-chips" role="group" aria-label="Areas">${areas.map((a) =>
+          `<button type="button" class="chip small" data-area="${esc(a)}" aria-pressed="${i.areas.includes(a)}">${esc(a)}</button>`).join('')}</div>
+        <textarea maxlength="10000" placeholder="What's the smallest version you could make in one evening?">${esc(i.note)}</textarea>
       </details>
     </div>
     <button class="ghost danger icon" data-del aria-label="Delete idea" title="Delete">✕</button>
@@ -558,10 +574,10 @@ async function renderWeek() {
     ${w.byMedium.length ? `<section class="card"><h2>Output</h2>${bars(w.byMedium)}</section>` : ''}
     ${studyCard(w)}
     <section class="card">
-      <h2>This week's prototype</h2>
-      <p class="hint" style="margin:0 0 .75rem">Pick the seed with the most "huh, wait" energy. One evening, grey boxes, then a 5-minute spark test.</p>
-      <select id="pick" aria-label="This week's prototype"><option value="">Choose an idea</option>${candidates.map((i) =>
-        `<option value="${i.id}" ${i.id === w.review.picked_idea_id ? 'selected' : ''}>${i.starred ? '★ ' : ''}${esc(i.text)}</option>`).join('')}</select>
+      <h2>This week's project</h2>
+      <p class="hint" style="margin:0 0 .75rem">Pick the seed with the most "huh, wait" energy and make the smallest version in one evening: grey boxes for a game, a breadboard for electronics, a test print for 3D. Then 5 minutes with it: spark or shelve.</p>
+      <select id="pick" aria-label="This week's project"><option value="">Choose an idea</option>${candidates.map((i) =>
+        `<option value="${i.id}" ${i.id === w.review.picked_idea_id ? 'selected' : ''}>${i.starred ? '★ ' : ''}${esc(i.text)}${i.areas.length ? ' (' + esc(i.areas.join(', ')) + ')' : ''}</option>`).join('')}</select>
     </section>
     <section class="card">
       <h2>Reflection</h2>
@@ -571,7 +587,7 @@ async function renderWeek() {
   const shift = (n) => { store.set('week', addDays(start, 7 * n)); renderWeek(); };
   $('#prev').addEventListener('click', () => shift(-1));
   $('#next').addEventListener('click', () => shift(1));
-  $('#pick').addEventListener('change', async (e) => { await api('PUT', 'weeks/' + start, { picked_idea_id: e.target.value || null }); toast(e.target.value ? 'Picked. Prototype it this week.' : 'Cleared'); });
+  $('#pick').addEventListener('change', async (e) => { await api('PUT', 'weeks/' + start, { picked_idea_id: e.target.value || null }); toast(e.target.value ? 'Picked. Make the smallest version this week.' : 'Cleared'); });
   $('#notes').addEventListener('change', async (e) => { await api('PUT', 'weeks/' + start, { notes: e.target.value }); toast('Saved'); });
 }
 
@@ -598,6 +614,9 @@ async function renderSettings() {
         <p class="hint">One per line. Keep it short: friction you remove, not chores you add.</p></section>
       <section class="card"><h2><label for="mediums">Mediums</label></h2>
         <textarea id="mediums" rows="6">${esc(s.mediums.join('\n'))}</textarea></section>
+      <section class="card"><h2><label for="areas">Idea areas</label></h2>
+        <textarea id="areas" rows="6">${esc(s.areas.join('\n'))}</textarea>
+        <p class="hint">One per line. Typing <span class="tag">#name</span> (no spaces, or a unique start like <span class="tag">#3d</span>) in an idea tags it.</p></section>
       <section class="card"><h2><label for="constraints">Constraints</label></h2>
         <textarea id="constraints" rows="12">${esc(s.constraints.join('\n'))}</textarea>
         <p class="hint">The 🎲 on Today picks from this list.</p></section>
@@ -609,7 +628,7 @@ async function renderSettings() {
   $('#settings').addEventListener('submit', async (e) => {
     e.preventDefault();
     await api('PUT', 'settings', {
-      checklist: lines('checklist'), mediums: lines('mediums'), constraints: lines('constraints'),
+      checklist: lines('checklist'), mediums: lines('mediums'), constraints: lines('constraints'), areas: lines('areas'),
       reminder: { enabled: $('#rem-on').checked, time: $('#rem-time').value, skipIfPracticed: $('#rem-skip').checked,
         days: $$('.chip.day').filter((b) => b.getAttribute('aria-pressed') === 'true').map((b) => Number(b.dataset.day)) },
     });
