@@ -414,7 +414,8 @@ function planItemRow(i, { edit = false } = {}) {
           <div class="grid2"><div><label>Day</label><input type="date" data-f="day" value="${esc(i.day)}"></div><div></div></div>
           <div><label>Title</label><input data-f="title" value="${esc(i.title)}" maxlength="300"></div>
           <div><label>Details</label><textarea data-f="detail" maxlength="4000">${esc(i.detail)}</textarea></div>
-          <div><button type="button" class="primary small" data-item-save="${i.id}">Save</button></div>
+          <div class="row"><button type="button" class="primary small" data-item-save="${i.id}">Save</button>
+            <button type="button" class="ghost danger small" data-item-del="${i.id}">Delete</button></div>
         </div></details>` : ''}
     </div>
   </li>`;
@@ -427,6 +428,10 @@ function bindPlanItems(after) {
     const li = b.closest('.plan-item'); const f = (k) => $(`[data-f="${k}"]`, li).value;
     await api('PATCH', 'plan-items/' + b.dataset.itemSave, { day: f('day'), title: f('title'), detail: f('detail') });
     toast('Saved'); after();
+  }));
+  $$('[data-item-del]').forEach((b) => b.addEventListener('click', async () => {
+    if (!confirm('Delete this item from the plan?')) return;
+    await api('DELETE', 'plan-items/' + b.dataset.itemDel); after();
   }));
 }
 
@@ -468,9 +473,21 @@ async function renderPlan() {
         <summary><span class="pw-title">Week ${n}${p.weeks[n - 1] ? ': ' + esc(p.weeks[n - 1]) : ''}</span>
           <span class="pill ${d === list.length ? 'done' : ''}">${d}/${list.length}</span></summary>
         <ul class="list plan-items">${list.map((i) => planItemRow(i, { edit: true })).join('')}</ul>
+        <details class="pi-edit pi-add"><summary>+ Add to week ${n}</summary>
+          <form class="stack" data-add-week="${n}">
+            <div class="grid2"><div><label>Day</label><input type="date" name="day" value="${esc(list[list.length - 1].day)}" required></div>
+              <div><label>Kind</label><select name="kind">${Object.entries(KIND_LABEL).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></div></div>
+            <div><label>Title</label><input name="title" maxlength="300" required></div>
+            <div><label>Details</label><textarea name="detail" maxlength="4000"></textarea></div>
+            <div><button class="primary small">Add</button></div>
+          </form></details>
       </details>`; }).join('')}`;
   $('#plan-pick')?.addEventListener('change', (e) => { location.hash = '#/plan?id=' + e.target.value; });
   bindPlanItems(renderPlan);
+  $$('[data-add-week]').forEach((f) => f.addEventListener('submit', async (e) => {
+    e.preventDefault(); const d = Object.fromEntries(new FormData(f));
+    await api('POST', `plans/${p.id}/items`, { ...d, week: Number(f.dataset.addWeek) }); toast('Added'); renderPlan();
+  }));
   if (current !== nums[0]) $('.plan-week[open]')?.scrollIntoView({ block: 'start' });
 }
 

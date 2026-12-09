@@ -360,6 +360,7 @@ route('PATCH', '/api/plans/(\\d+)', ({ m, body }) => {
   const id = getPlan(Number(m[1])).id;
   if ('name' in body) { const n = str(body.name, 200); need(n, 'name'); db.prepare('UPDATE plans SET name = ? WHERE id = ?').run(n, id); }
   if ('active' in body) db.prepare('UPDATE plans SET active = ? WHERE id = ?').run(body.active ? 1 : 0, id);
+  if (Array.isArray(body.weeks)) db.prepare('UPDATE plans SET weeks = ? WHERE id = ?').run(JSON.stringify(body.weeks.map((w) => str(w, 200))), id);
   return planSummary(getPlan(id));
 });
 
@@ -377,6 +378,17 @@ route('PATCH', '/api/plan-items/(\\d+)', ({ m, body }) => {
   if ('detail' in body) db.prepare('UPDATE plan_items SET detail = ? WHERE id = ?').run(str(body.detail, 4000), id);
   return planItem(db.prepare('SELECT * FROM plan_items WHERE id = ?').get(id));
 });
+
+route('POST', '/api/plans/(\\d+)/items', ({ m, body }) => {
+  const id = getPlan(Number(m[1])).id, week = int(body.week);
+  need(week >= 1, 'week'); need(DAY.test(body.day || ''), 'day'); need(KINDS.includes(body.kind), 'kind');
+  const title = str(body.title, 300); need(title, 'title');
+  const r = db.prepare('INSERT INTO plan_items (plan_id, week, day, kind, title, detail, medium) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(id, week, body.day, body.kind, title, str(body.detail, 4000), str(body.medium, 60));
+  return planItem(db.prepare('SELECT * FROM plan_items WHERE id = ?').get(r.lastInsertRowid));
+});
+
+route('DELETE', '/api/plan-items/(\\d+)', ({ m }) => { db.prepare('DELETE FROM plan_items WHERE id = ?').run(Number(m[1])); return { ok: true }; });
 
 route('GET', '/api/stats', ({ q }) => stats(q.get('from') || '0000-00-00', q.get('to') || '9999-99-99'));
 
