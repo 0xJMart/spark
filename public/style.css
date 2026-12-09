@@ -501,3 +501,42 @@ a.button {
 }
 /* inline links in hints: bigger hit area without shifting the layout */
 .hint a { display: inline-block; padding: 13px 4px; margin: -13px -4px; }
+
+/* ---------- learning plan ---------- */
+.pill.kind.build { background: var(--good-soft); color: var(--good); }
+.pill.kind.art { background: var(--accent-soft); color: var(--accent-text); }
+.pill.kind.milestone { background: var(--text); color: var(--bg); }
+.pill.today { background: var(--accent); color: var(--accent-ink); }
+.pill.late { background: var(--accent-soft); color: var(--accent-text); }
+.card > h2 a.end { font-weight: 500; }
+.drill-item + .drill-item { margin-top: var(--s4); padding-top: var(--s4); border-top: 1px solid var(--line); }
+.drill-meta, .pi-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+.drill-title { font-size: 1.125rem; font-weight: 650; margin: var(--s2) 0 var(--s1); overflow-wrap: anywhere; }
+.drill-detail, .pi-detail { color: var(--muted); font-size: .9375rem; white-space: pre-line; overflow-wrap: anywhere; }
+.drill-item button { margin-top: var(--s3); }
+.drill-item button.done { background: var(--good-soft); color: var(--good); border-color: transparent; }
+.drill-item.done .drill-title { text-decoration: line-through; text-decoration-color: var(--muted); }
+.milestone-line { margin: var(--s4) 0 0; padding-top: var(--s3); border-top: 1px solid var(--line); font-size: .9375rem; }
+.plan-week { padding: 0; }
+.plan-week > summary {
+  display: flex; align-items: center; gap: var(--s2); padding: var(--s4); cursor: pointer; list-style: none;
+  min-height: var(--tap); font-weight: 650;
+}
+.plan-week > summary::-webkit-details-marker { display: none; }
+.plan-week > summary::before { content: "▸"; color: var(--muted); transition: transform .15s ease; }
+.plan-week[open] > summary::before { transform: rotate(90deg); }
+.plan-week > summary .pill { margin-left: auto; }
+.plan-week > .list { padding: 0 var(--s4) var(--s4); }
+@media (min-width: 720px) { .plan-week > summary { padding: var(--s5); } .plan-week > .list { padding: 0 var(--s5) var(--s5); } }
+.plan-item { display: flex; gap: var(--s3); align-items: flex-start; }
+.plan-item > input[type=checkbox] { width: 22px; height: 22px; margin: 2px 0 0; flex: none; accent-color: var(--good); }
+.plan-item .body { flex: 1; min-width: 0; }
+.pi-day { font-size: .875rem; color: var(--muted); font-variant-numeric: tabular-nums; min-width: 6.5em; }
+.pi-title { font-weight: 600; margin-top: var(--s1); overflow-wrap: anywhere; }
+.plan-item.done .pi-title { text-decoration: line-through; text-decoration-color: var(--muted); color: var(--muted); }
+.plan-item.skipped { opacity: .6; }
+.pi-edit > summary { display: inline-flex; align-items: center; min-height: 36px; font-size: .875rem; color: var(--muted); cursor: pointer; }
+.pi-edit[open] > summary { margin-bottom: var(--s2); }
+.plan-row { flex-wrap: nowrap; }
+.plan-row a.grow { min-width: 0; overflow-wrap: anywhere; }
+@media (pointer: coarse), (max-width: 719px) { .pi-edit > summary { min-height: var(--tap); } }

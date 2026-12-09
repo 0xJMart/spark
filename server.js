@@ -49,6 +49,14 @@ db.exec(`
     size INTEGER NOT NULL, caption TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now')));
   CREATE INDEX IF NOT EXISTS photos_day ON photos(day);
   CREATE INDEX IF NOT EXISTS photos_session ON photos(session_id);
+  CREATE TABLE IF NOT EXISTS plans (
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL, idea_id INTEGER, weeks TEXT NOT NULL DEFAULT '[]',
+    active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+  CREATE TABLE IF NOT EXISTS plan_items (
+    id INTEGER PRIMARY KEY, plan_id INTEGER NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
+    week INTEGER NOT NULL, day TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '', medium TEXT NOT NULL DEFAULT '', done_at TEXT, session_id INTEGER);
+  CREATE INDEX IF NOT EXISTS plan_items_day ON plan_items(day);
 `);
 
 const DEFAULTS = {
@@ -147,6 +155,7 @@ route('GET', '/api/today', ({ q }) => {
     mediums: getSetting('mediums'), constraints: getSetting('constraints'),
     reminder: { ...DEFAULTS.reminder, ...getSetting('reminder') },
     reviewDue: reviewDue(),
+    drills: planToday(day),
   };
 });
 
@@ -175,6 +184,9 @@ route('POST', '/api/sessions', ({ body }) => {
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(body.day, str(body.medium, 60), int(body.minutes), int(body.count),
     str(body.unit, 40), str(body.constraint, 300), str(body.note), body.preflight ? 1 : 0,
     body.study ? 1 : 0, body.study ? str(body.source, 500) : '');
+  // Logging a session can tick off the plan drill it was for.
+  if (body.plan_item_id) db.prepare('UPDATE plan_items SET done_at = COALESCE(done_at, ?), session_id = ? WHERE id = ?')
+    .run(body.day, r.lastInsertRowid, Number(body.plan_item_id));
   return db.prepare('SELECT * FROM sessions WHERE id = ?').get(r.lastInsertRowid);
 });
 
@@ -185,6 +197,7 @@ route('GET', '/api/sources', () => db.prepare(`SELECT source FROM sessions WHERE
 route('DELETE', '/api/sessions/(\\d+)', ({ m }) => {
   // A session's photos stay in the gallery as loose photos for that day.
   db.prepare('UPDATE photos SET session_id = NULL WHERE session_id = ?').run(Number(m[1]));
+  db.prepare('UPDATE plan_items SET session_id = NULL WHERE session_id = ?').run(Number(m[1]));
   db.prepare('DELETE FROM sessions WHERE id = ?').run(Number(m[1])); return { ok: true };
 });
 
@@ -284,6 +297,8 @@ route('GET', '/api/weeks/(\\d{4}-\\d{2}-\\d{2})', ({ m }) => {
     practicedDays: db.prepare('SELECT DISTINCT day FROM sessions WHERE day BETWEEN ? AND ?').all(from, to).map((r) => r.day),
     ideasCaptured: db.prepare("SELECT COUNT(*) n FROM ideas WHERE date(created_at, 'localtime') BETWEEN ? AND ?").get(from, to).n,
     picked: review.picked_idea_id ? getIdea(review.picked_idea_id) ?? null : null,
+    planItems: db.prepare(`SELECT i.*, p.name plan, p.weeks FROM plan_items i JOIN plans p ON p.id = i.plan_id
+      WHERE p.active = 1 AND i.day BETWEEN ? AND ? ORDER BY i.day, i.id`).all(from, to).map(planItem),
   };
 });
 
@@ -296,6 +311,71 @@ route('PUT', '/api/weeks/(\\d{4}-\\d{2}-\\d{2})', ({ m, body }) => {
     if (id) db.prepare("UPDATE ideas SET status = 'picked', updated_at = datetime('now') WHERE id = ? AND status = 'seed'").run(id);
   }
   return { ok: true };
+});
+
+// ---- learning plans: dated drills (build / art / design) building up to weekly milestones ----
+// A drill belongs to its day: a missed one shows as skipped, it never piles up. A milestone stays on Today until done.
+const KINDS = ['build', 'art', 'design', 'milestone'];
+const planItem = ({ weeks, ...i }) => ({ ...i, done: !!i.done_at, weekTitle: weeks ? JSON.parse(weeks)[i.week - 1] || '' : undefined });
+const planSummary = (p) => ({ ...p, weeks: JSON.parse(p.weeks || '[]'), active: !!p.active,
+  ...db.prepare('SELECT COUNT(*) total, COUNT(done_at) done, MIN(day) start, MAX(day) end FROM plan_items WHERE plan_id = ?').get(p.id) });
+const getPlan = (id) => { const p = db.prepare('SELECT * FROM plans WHERE id = ?').get(id); if (!p) throw new HttpError(404, 'not found'); return p; };
+function planToday(day) {
+  const q = `SELECT i.*, p.name plan, p.weeks FROM plan_items i JOIN plans p ON p.id = i.plan_id WHERE p.active = 1`;
+  const items = db.prepare(q + " AND i.day = ? ORDER BY i.kind = 'milestone', i.id").all(day).map(planItem);
+  const milestone = db.prepare(q + " AND i.kind = 'milestone' AND i.done_at IS NULL AND i.day <= ? ORDER BY i.day LIMIT 1")
+    .get(addDays(mondayOf(day), 6));
+  if (!items.length && !milestone) return null;
+  return { items, milestone: milestone ? planItem(milestone) : null };
+}
+
+route('GET', '/api/plans', () => db.prepare('SELECT * FROM plans ORDER BY active DESC, id DESC').all().map(planSummary));
+
+route('GET', '/api/plans/(\\d+)', ({ m }) => {
+  const p = getPlan(Number(m[1]));
+  return { ...planSummary(p), idea: p.idea_id ? getIdea(p.idea_id) ?? null : null,
+    items: db.prepare('SELECT * FROM plan_items WHERE plan_id = ? ORDER BY day, id').all(p.id).map(planItem) };
+});
+
+// Import: { name, idea_id?, weeks: [{ title, items: [{ day, kind, title, detail?, medium? }] }] }
+route('POST', '/api/plans', ({ body }) => {
+  const name = str(body.name, 200); need(name, 'name');
+  need(Array.isArray(body.weeks) && body.weeks.length, 'weeks');
+  db.exec('BEGIN');
+  try {
+    const r = db.prepare('INSERT INTO plans (name, idea_id, weeks) VALUES (?, ?, ?)')
+      .run(name, body.idea_id ? Number(body.idea_id) : null, JSON.stringify(body.weeks.map((w) => str(w?.title, 200))));
+    const ins = db.prepare('INSERT INTO plan_items (plan_id, week, day, kind, title, detail, medium) VALUES (?, ?, ?, ?, ?, ?, ?)');
+    body.weeks.forEach((w, wi) => (Array.isArray(w?.items) ? w.items : []).forEach((it) => {
+      need(DAY.test(it?.day || ''), `week ${wi + 1}: item day`); need(KINDS.includes(it.kind), `week ${wi + 1}: item kind`);
+      need(str(it.title), `week ${wi + 1}: item title`);
+      ins.run(r.lastInsertRowid, wi + 1, it.day, it.kind, str(it.title, 300), str(it.detail, 4000), str(it.medium, 60));
+    }));
+    db.exec('COMMIT');
+    return planSummary(getPlan(r.lastInsertRowid));
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+});
+
+route('PATCH', '/api/plans/(\\d+)', ({ m, body }) => {
+  const id = getPlan(Number(m[1])).id;
+  if ('name' in body) { const n = str(body.name, 200); need(n, 'name'); db.prepare('UPDATE plans SET name = ? WHERE id = ?').run(n, id); }
+  if ('active' in body) db.prepare('UPDATE plans SET active = ? WHERE id = ?').run(body.active ? 1 : 0, id);
+  return planSummary(getPlan(id));
+});
+
+route('DELETE', '/api/plans/(\\d+)', ({ m }) => { db.prepare('DELETE FROM plans WHERE id = ?').run(Number(m[1])); return { ok: true }; });
+
+route('PATCH', '/api/plan-items/(\\d+)', ({ m, body }) => {
+  const id = Number(m[1]);
+  need(db.prepare('SELECT 1 FROM plan_items WHERE id = ?').get(id), 'item');
+  if ('done' in body) {
+    const on = DAY.test(body.day || '') ? body.day : localDay();
+    db.prepare('UPDATE plan_items SET done_at = ? WHERE id = ?').run(body.done ? on : null, id);
+  }
+  if ('day' in body && !('done' in body)) { need(DAY.test(body.day || ''), 'day'); db.prepare('UPDATE plan_items SET day = ? WHERE id = ?').run(body.day, id); }
+  if ('title' in body) { const t = str(body.title, 300); need(t, 'title'); db.prepare('UPDATE plan_items SET title = ? WHERE id = ?').run(t, id); }
+  if ('detail' in body) db.prepare('UPDATE plan_items SET detail = ? WHERE id = ?').run(str(body.detail, 4000), id);
+  return planItem(db.prepare('SELECT * FROM plan_items WHERE id = ?').get(id));
 });
 
 route('GET', '/api/stats', ({ q }) => stats(q.get('from') || '0000-00-00', q.get('to') || '9999-99-99'));
@@ -346,7 +426,7 @@ route('PUT', '/api/settings', ({ body }) => {
 
 route('GET', '/api/export', () => {
   const out = {};
-  for (const t of ['ideas', 'sessions', 'checklist_items', 'checks', 'days', 'reviews', 'settings', 'photos']) {
+  for (const t of ['ideas', 'sessions', 'checklist_items', 'checks', 'days', 'reviews', 'settings', 'photos', 'plans', 'plan_items']) {
     out[t] = db.prepare(`SELECT * FROM ${t}`).all();
   }
   return out;
@@ -372,7 +452,10 @@ async function sendReminder(test = false) {
   const day = localDay();
   const plan = db.prepare("SELECT plan FROM days WHERE day <= ? AND plan != '' ORDER BY day DESC LIMIT 1").get(day)?.plan;
   const constraint = db.prepare('SELECT constraint_text FROM days WHERE day = ?').get(day)?.constraint_text;
-  const body = [plan || 'Time for a small creative session. 10 minutes counts.', constraint ? `Constraint: ${constraint}` : '']
+  const drill = db.prepare(`SELECT i.kind, i.title FROM plan_items i JOIN plans p ON p.id = i.plan_id
+    WHERE p.active = 1 AND i.day = ? AND i.done_at IS NULL ORDER BY i.kind = 'milestone', i.id LIMIT 1`).get(day);
+  const body = [plan || 'Time for a small creative session. 10 minutes counts.',
+    drill ? `Today's ${drill.kind}: ${drill.title}` : '', constraint && constraint !== drill?.title ? `Constraint: ${constraint}` : '']
     .filter(Boolean).join('\n');
   await push({ title: test ? 'Spark (test)' : 'Spark: your if-then time', body });
 }

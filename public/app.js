@@ -125,7 +125,7 @@ $('#capture').addEventListener('submit', async (e) => {
 
 // ---- router ----
 const route = () => (location.hash.replace(/^#\/?/, '').split('?')[0] || 'today');
-const views = { today: renderToday, ideas: renderIdeas, log: renderLog, gallery: renderGallery, week: renderWeek, settings: renderSettings };
+const views = { today: renderToday, ideas: renderIdeas, log: renderLog, gallery: renderGallery, week: renderWeek, settings: renderSettings, plan: renderPlan };
 function go() {
   const r = views[route()] ? route() : 'today';
   $$('nav a').forEach((a) => {
@@ -160,6 +160,7 @@ async function renderToday() {
       <span class="rb-text"><strong>Your week's ready to review</strong>
         <span>${t.reviewDue.days} day${t.reviewDue.days === 1 ? '' : 's'} · ${t.reviewDue.sessions} session${t.reviewDue.sessions === 1 ? '' : 's'} · ${fmtMin(t.reviewDue.minutes)}${t.reviewDue.made ? ` · ${t.reviewDue.made} made` : ''}. About 15 minutes.</span></span>
       <span class="rb-go" aria-hidden="true">→</span></a>` : ''}
+    ${drillCard(t.drills, day)}
 
     <section class="card step">
       <h2><span class="step-n" aria-hidden="true">1</span>Pre-flight <span class="pill ${ready ? 'done' : ''}" id="pf-count">${done}/${all}</span></h2>
@@ -233,6 +234,14 @@ async function renderToday() {
     saveDay('constraint', val);
   };
   $('#constraint').addEventListener('change', (e) => setConstraint(e.target.value.trim()));
+  // Today's plan drill is the constraint unless you've already picked one.
+  const drill = t.drills?.items.find((i) => !i.done);
+  if (drill && !t.constraint) setConstraint(drill.title);
+  $$('[data-drill-done]').forEach((b) => b.addEventListener('click', async () => {
+    const done = b.getAttribute('aria-pressed') !== 'true';
+    await api('PATCH', 'plan-items/' + b.dataset.drillDone, { done, day });
+    if (done) toast('Drill done.'); renderToday();
+  }));
   $('#roll').addEventListener('click', () => {
     const pool = t.constraints.filter((c) => c !== $('#constraint').value);
     if (pool.length) setConstraint(pool[Math.floor(Math.random() * pool.length)]);
@@ -278,7 +287,7 @@ async function renderToday() {
   // log form
   function openLog(mins, preflight) {
     const card = $('#log-card'); card.hidden = false;
-    const lastMedium = store.get('medium', t.mediums[0]);
+    const lastMedium = drill?.medium && t.mediums.includes(drill.medium) ? drill.medium : store.get('medium', t.mediums[0]);
     card.innerHTML = `
       <h2>What did you make?</h2>
       <form id="log-form" class="stack">
@@ -300,6 +309,7 @@ async function renderToday() {
             <datalist id="sources"></datalist>
           </div>
         </div>
+        ${drill ? `<label class="switch"><input type="checkbox" id="drill-done" checked><span>Completes today's drill: ${esc(drill.title)}</span></label>` : ''}
         <div><label for="log-photos">Photos <span style="font-weight:400">(optional)</span></label>
           <input type="file" id="log-photos" accept="image/*" multiple></div>
         <div class="log-actions"><button class="primary" type="submit">Log it</button><button type="button" class="ghost" id="log-cancel">Cancel</button></div>
@@ -320,6 +330,7 @@ async function renderToday() {
         const saved = await api('POST', 'sessions', {
           day, medium, minutes: $('#minutes').value, count: $('#count').value, unit,
           constraint: $('#constraint').value, note: $('#note').value, preflight, study, source,
+          plan_item_id: drill && $('#drill-done')?.checked ? drill.id : null,
         });
         store.set('medium', medium); store.set('unit', unit); store.set('study', study); if (study) store.set('source', source);
         if (files.length) await uploadPhotos(files, { day, sessionId: saved.id });
@@ -363,6 +374,104 @@ function bindSessionActions(sessions, after) {
   }));
   const photos = sessions.flatMap((s) => (s.photos || []).map((p) => ({ ...p, medium: s.medium, count: s.count, unit: s.unit, note: s.note })));
   $$('[data-open-photo]').forEach((b) => b.addEventListener('click', () => openPhoto(b.dataset.openPhoto, photos, after)));
+}
+
+// ---- plan drills ----
+const KIND_LABEL = { build: 'Build', art: 'Art', design: 'Design', milestone: 'Milestone' };
+const kindPill = (k) => `<span class="pill kind ${esc(k)}">${KIND_LABEL[k] || esc(k)}</span>`;
+
+function drillCard(p, day) {
+  if (!p) return '';
+  const ms = p.milestone && !p.items.some((i) => i.id === p.milestone.id) ? p.milestone : null;
+  const planId = (p.items[0] || p.milestone).plan_id;
+  return `<section class="card drill">
+    <h2>${p.items.length ? "Today's drill" : 'No drill today'} <a class="end small" href="#/plan?id=${planId}">Plan →</a></h2>
+    ${p.items.map((i) => `<div class="drill-item ${i.done ? 'done' : ''}">
+      <div class="drill-meta">${kindPill(i.kind)}<span class="muted small">${esc(i.plan)} · Week ${i.week}${i.weekTitle ? ': ' + esc(i.weekTitle) : ''}</span></div>
+      <div class="drill-title">${esc(i.title)}</div>
+      ${i.detail ? `<div class="drill-detail">${esc(i.detail)}</div>` : ''}
+      <button class="small ${i.done ? 'done' : ''}" data-drill-done="${i.id}" aria-pressed="${i.done}">${i.done ? '✓ Done' : 'Mark done'}</button>
+    </div>`).join('')}
+    ${p.items.length ? '' : '<p class="hint" style="margin-top:0">Rest day in the plan. A free session still counts.</p>'}
+    ${ms ? `<p class="milestone-line"><span aria-hidden="true">🏁 </span>Milestone${ms.day < day ? ' (carried over)' : ` · ${esc(fmtDay(ms.day, { weekday: 'short' }))}`}: <strong>${esc(ms.title)}</strong></p>` : ''}
+  </section>`;
+}
+
+// One plan item as a list row. A drill whose day passed undone is "skipped" (fine, it doesn't stack);
+// a milestone that's past due is "carried over" until it's done.
+function planItemRow(i, { edit = false } = {}) {
+  const day = today();
+  const status = i.done ? '' : i.day === day ? '<span class="pill today">Today</span>'
+    : i.day < day ? (i.kind === 'milestone' ? '<span class="pill late">Carried over</span>' : '<span class="pill">Skipped</span>') : '';
+  return `<li class="plan-item ${i.done ? 'done' : ''} ${!i.done && i.day < day && i.kind !== 'milestone' ? 'skipped' : ''}" data-item="${i.id}">
+    <input type="checkbox" data-item-done="${i.id}" ${i.done ? 'checked' : ''} aria-label="Done: ${esc(i.title)}">
+    <div class="body">
+      <div class="pi-meta"><span class="pi-day">${esc(fmtDay(i.day, { weekday: 'short', month: 'short', day: 'numeric' }))}</span>${kindPill(i.kind)}${status}</div>
+      <div class="pi-title">${esc(i.title)}</div>
+      ${i.detail ? `<div class="pi-detail">${esc(i.detail)}</div>` : ''}
+      ${edit ? `<details class="pi-edit"><summary>Edit</summary>
+        <div class="stack">
+          <div class="grid2"><div><label>Day</label><input type="date" data-f="day" value="${esc(i.day)}"></div><div></div></div>
+          <div><label>Title</label><input data-f="title" value="${esc(i.title)}" maxlength="300"></div>
+          <div><label>Details</label><textarea data-f="detail" maxlength="4000">${esc(i.detail)}</textarea></div>
+          <div><button type="button" class="primary small" data-item-save="${i.id}">Save</button></div>
+        </div></details>` : ''}
+    </div>
+  </li>`;
+}
+function bindPlanItems(after) {
+  $$('[data-item-done]').forEach((cb) => cb.addEventListener('change', async () => {
+    await api('PATCH', 'plan-items/' + cb.dataset.itemDone, { done: cb.checked, day: today() }); after();
+  }));
+  $$('[data-item-save]').forEach((b) => b.addEventListener('click', async () => {
+    const li = b.closest('.plan-item'); const f = (k) => $(`[data-f="${k}"]`, li).value;
+    await api('PATCH', 'plan-items/' + b.dataset.itemSave, { day: f('day'), title: f('title'), detail: f('detail') });
+    toast('Saved'); after();
+  }));
+}
+
+// ---- Plan ----
+async function renderPlan() {
+  const id0 = new URLSearchParams(location.hash.split('?')[1] || '').get('id');
+  const plans = await api('GET', 'plans');
+  const pick = plans.find((p) => String(p.id) === id0) || plans.find((p) => p.active) || plans[0];
+  if (!pick) {
+    view.innerHTML = `<header class="page-head"><h1>Plan</h1></header>
+      <p class="empty-state"><strong>No learning plan yet</strong>Import one in <a href="#/settings">Settings</a>.</p>`;
+    return;
+  }
+  const p = await api('GET', 'plans/' + pick.id);
+  const day = today(), mon = monday(day);
+  const weeks = {}; p.items.forEach((i) => (weeks[i.week] ||= []).push(i));
+  const nums = Object.keys(weeks).map(Number).sort((a, b) => a - b);
+  // Open this week's section, or the next one coming up if today is between weeks / before the plan starts.
+  const current = nums.find((n) => weeks[n].some((i) => i.day >= mon && i.day <= addDays(mon, 6)))
+    ?? nums.find((n) => weeks[n].some((i) => i.day >= day)) ?? nums[nums.length - 1];
+  const skipped = p.items.filter((i) => !i.done && i.day < day && i.kind !== 'milestone').length;
+  const pct = p.total ? Math.round((p.done / p.total) * 100) : 0;
+
+  view.innerHTML = `
+    <header class="page-head">
+      <h1>${esc(p.name)}</h1>
+      ${p.idea ? `<p class="sub">For: ${esc(p.idea.text)}</p>` : ''}
+    </header>
+    ${plans.length > 1 ? `<select id="plan-pick" aria-label="Plan" style="margin-bottom:var(--s3)">${plans.map((x) =>
+      `<option value="${x.id}" ${x.id === p.id ? 'selected' : ''}>${esc(x.name)}${x.active ? '' : ' (paused)'}</option>`).join('')}</select>` : ''}
+    <section class="card">
+      <h2>Progress <span class="muted small">${p.done} of ${p.total} · ${pct}%</span></h2>
+      <div class="split-bar" role="img" aria-label="${pct}% done"><div class="fill practice" style="flex:${p.done}"></div><div style="flex:${p.total - p.done}"></div></div>
+      <p class="hint">${esc(fmtDay(p.start, { month: 'short', day: 'numeric' }))} – ${esc(fmtDay(p.end, { month: 'short', day: 'numeric' }))}.
+        ${skipped ? `${skipped} skipped, and that's fine: missed drills don't stack up. Milestones carry over until done.` : 'Missed drills get skipped, not stacked. Milestones carry over until done.'}</p>
+    </section>
+    ${nums.map((n) => { const list = weeks[n], d = list.filter((i) => i.done).length;
+      return `<details class="card plan-week" ${n === current ? 'open' : ''}>
+        <summary><span class="pw-title">Week ${n}${p.weeks[n - 1] ? ': ' + esc(p.weeks[n - 1]) : ''}</span>
+          <span class="pill ${d === list.length ? 'done' : ''}">${d}/${list.length}</span></summary>
+        <ul class="list plan-items">${list.map((i) => planItemRow(i, { edit: true })).join('')}</ul>
+      </details>`; }).join('')}`;
+  $('#plan-pick')?.addEventListener('change', (e) => { location.hash = '#/plan?id=' + e.target.value; });
+  bindPlanItems(renderPlan);
+  if (current !== nums[0]) $('.plan-week[open]')?.scrollIntoView({ block: 'start' });
 }
 
 function monthGrid(day, onDays) {
@@ -581,6 +690,10 @@ async function renderWeek() {
     </div>
     ${w.byMedium.length ? `<section class="card"><h2>Output</h2>${bars(w.byMedium)}</section>` : ''}
     ${studyCard(w)}
+    ${w.planItems.length ? `<section class="card">
+      <h2>Plan <a class="end small" href="#/plan?id=${w.planItems[0].plan_id}">Whole plan →</a></h2>
+      <ul class="list plan-items">${w.planItems.map((i) => planItemRow(i)).join('')}</ul>
+    </section>` : ''}
     <section class="card">
       <h2>This week's project</h2>
       <p class="hint" style="margin:0 0 .75rem">Pick the seed with the most "huh, wait" energy and make the smallest version in one evening: grey boxes for a game, a breadboard for electronics, a test print for 3D. Then 5 minutes with it: spark or shelve.</p>
@@ -598,11 +711,12 @@ async function renderWeek() {
   $('#next').addEventListener('click', () => shift(1));
   $('#pick').addEventListener('change', async (e) => { await api('PUT', 'weeks/' + start, { picked_idea_id: e.target.value || null }); toast(e.target.value ? 'Picked. Make the smallest version this week.' : 'Cleared'); });
   $('#notes').addEventListener('change', async (e) => { await api('PUT', 'weeks/' + start, { notes: e.target.value }); toast('Saved'); });
+  bindPlanItems(renderWeek);
 }
 
 // ---- Settings ----
 async function renderSettings() {
-  const s = await api('GET', 'settings');
+  const [s, plans] = await Promise.all([api('GET', 'settings'), api('GET', 'plans')]);
   view.innerHTML = `
     <header class="page-head"><h1>Settings</h1></header>
     <form id="settings">
@@ -640,7 +754,30 @@ async function renderSettings() {
         <textarea id="constraints" rows="12">${esc(s.constraints.join('\n'))}</textarea>
         <p class="hint">The 🎲 on Today picks from this list.</p></section>
       <div class="form-actions"><button class="primary" type="submit">Save</button><a href="api/export" download="spark-export.json">Export all data (JSON)</a></div>
-    </form>`;
+    </form>
+    <section class="card"><h2>Learning plans</h2>
+      ${plans.length ? `<ul class="list">${plans.map((p) => `<li class="row plan-row">
+        <a class="grow" href="#/plan?id=${p.id}">${esc(p.name)}</a><span class="muted small">${p.done}/${p.total}</span>
+        <label class="switch" style="margin:0"><input type="checkbox" data-plan-active="${p.id}" ${p.active ? 'checked' : ''}><span>On Today</span></label>
+        <button class="ghost danger icon" data-plan-del="${p.id}" aria-label="Delete plan ${esc(p.name)}">✕</button></li>`).join('')}</ul>`
+        : '<p class="hint" style="margin-top:0">No plans yet.</p>'}
+      <details class="pi-edit" style="margin-top:var(--s3)"><summary>Import a plan (JSON)</summary>
+        <textarea id="plan-json" rows="8" spellcheck="false" placeholder='{"name": "…", "weeks": [{"title": "…", "items": [{"day": "2027-01-04", "kind": "build", "title": "…", "detail": "…", "medium": "Electronics"}]}]}'></textarea>
+        <p class="hint">Kinds: build, art, design, milestone. Ask Claude to write one for a project.</p>
+        <button type="button" id="plan-import">Import</button>
+      </details>
+    </section>`;
+  $$('[data-plan-active]').forEach((cb) => cb.addEventListener('change', async () => {
+    await api('PATCH', 'plans/' + cb.dataset.planActive, { active: cb.checked }); toast(cb.checked ? 'Plan shows on Today' : 'Plan paused');
+  }));
+  $$('[data-plan-del]').forEach((b) => b.addEventListener('click', async () => {
+    if (!confirm('Delete this plan and its progress? Sessions you logged stay.')) return;
+    await api('DELETE', 'plans/' + b.dataset.planDel); renderSettings();
+  }));
+  $('#plan-import').addEventListener('click', async () => {
+    let body; try { body = JSON.parse($('#plan-json').value); } catch { toast("That isn't valid JSON"); return; }
+    const p = await api('POST', 'plans', body); toast(`Imported ${p.total} items`); location.hash = '#/plan?id=' + p.id;
+  });
   const lines = (id) => $('#' + id).value.split('\n').map((x) => x.trim()).filter(Boolean);
   $$('.chip.day').forEach((b) => b.addEventListener('click', () => b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true'))));
   $('#rem-test').addEventListener('click', async () => { await api('POST', 'reminder/test'); toast('Test sent. Check your phone.'); });
